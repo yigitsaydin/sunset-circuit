@@ -86,15 +86,18 @@ import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 const CONFIG={
  sim:{hz:120,maxFrame:.15,laps:3,checkpoints:48,roadHalf:6,countdown:3,gateMargin:.5,gateWindow:1.5,maxJump:3.5,reverseRoom:8,lapNotice:2.3},
  // Tyre peak and falloff, static axle geometry, pitch load transfer and inertias.
- car:{mass:1180,inertia:1750,front:1.16,rear:1.28,height:.49,g:9.81,mu:1.19,
-  frontPeak:.128,rearPeak:.147,slide:.72,handGrip:.23,grass:.45,transferRate:8,
-  lowSpeed:5,blendStart:1,kinYaw:18,kinSide:22,stop:.055,directionSwitch:.35,falloff:1.35,tcCut:.42,steer:.57,fastSteer:.082,steerScale:17,steerRate:7,returnRate:11,
-  yawLimit:4.7,brake:13.6,bias:.64,handBrake:2.5,reverse:5.2,reverseLimit:11,
+ car:{mass:1180,inertia:1750,front:1.16,rear:1.28,height:.36,g:9.81,mu:1.19,
+  frontPeak:.142,rearPeak:.119,rearGrip:1.17,slide:.82,handGrip:.23,grass:.45,transferRate:8,
+  lowSpeed:5,blendStart:1,kinYaw:18,kinSide:22,stop:.055,directionSwitch:.35,falloff:1.35,tcCut:.42,
+  // Digital steering: gradual key travel, a soft centre and quicker release.
+  steer:.49,fastSteer:.019,steerScale:9.1,keyRise:2.7,keyReturn:5.8,keyCenter:.55,steerRate:18,
+  throttleRise:6,brakeRise:8,driveLimit:6900,
+  yawLimit:4.7,brake:9.6,bias:.72,handBrake:2.5,reverse:5.2,reverseLimit:11,
   traction:.88,stability:3.4,roll:.087,pitch:.055,suspension:7},
  // Wheel radius, final drive, gear ratios and [rpm, torque in Nm].
  engine:{radius:.38,final:4.3,ratios:[3.48,2.38,1.77,1.39,1.11,.93],
   curve:[[0,225],[1000,255],[3200,350],[4800,385],[6000,355],[7000,276],[7600,0]],
-  idle:950,up:6750,down:3900,limit:7500,shift:.19,efficiency:.91,engineBrake:39,
+  idle:950,up:6750,down:3900,limit:7500,shift:.19,efficiency:.91,engineBrake:18,
   air:.86,rolling:155,grassDrag:1.04,rpmRate:16,launchRpm:850,slipRpm:450,shiftPower:.12,warning:400,referenceSpeed:61},
  // Three overlapping chassis circles, oriented wall boxes and impulse response.
  contact:{radius:1.01,spacing:1.02,cell:9,wallLane:7.55,wallStep:3.78,bend:.185,
@@ -195,7 +198,7 @@ for(let i=0;i<54;i++){
  const a=i*2.4,r=245+rand()*65,h=14+rand()*33;
  const hill=new T.Mesh(new T.ConeGeometry(42+rand()*68,h,7),new T.MeshBasicMaterial({color:i%2?0xb57281:0x996582,fog:false}));scene.add(hill);
  hill.position.set(80+Math.sin(a)*r,h/2-3,Math.cos(a)*r);
- 
+
 }
 function fallback(name){
  const g=new T.Group();
@@ -486,7 +489,7 @@ function sync(c){
  c.speed=c.vel.dot(f);c.side=c.vel.dot(right(f))
 }
 function initCar(c){
- Object.assign(c,{vel:new V(),yawRate:0,delta:0,slipF:0,slipR:0,ax:0,ay:0,gear:1,
+ Object.assign(c,{vel:new V(),keyAxis:0,pedal:0,braking:0,yawRate:0,delta:0,slipF:0,slipR:0,ax:0,ay:0,gear:1,
  rpm:E.idle,shiftTime:0,gas:0,skid:0,scrape:0,stall:0,trail:0,impactTime:-1,
  lastMarks:[null,null],bodyLean:0,bodyPitch:0});
 }
@@ -525,18 +528,24 @@ function drive(c,dt){
  const w=down('KeyW','ArrowUp'),s=down('KeyS','ArrowDown'),hand=keys.has('Space');
  const u=c.speed,v=c.side,r=c.yawRate,abs=Math.abs(u),L=C.front+C.rear;
  const input=down('KeyA','ArrowLeft')-down('KeyD','ArrowRight');
- c.steer=damp(c.steer,input,input?C.steerRate:C.returnRate,dt);
+ const returning=!input||c.keyAxis*input<0;
+ const step=(returning?C.keyReturn:C.keyRise)*dt;
+ c.keyAxis+=clamp(input-c.keyAxis,-step,step);
+ const target=c.keyAxis*lerp(C.keyCenter,1,Math.abs(c.keyAxis));
+ c.steer=damp(c.steer,target,C.steerRate,dt);
  c.delta=c.steer*lerp(C.fastSteer,C.steer,1/(1+(abs/C.steerScale)**2));
  const braking=(s&&u>C.directionSwitch)||(w&&u<-C.directionSwitch),reverse=s&&!braking;
- c.gas=braking?0:w||Number(reverse);
+ c.pedal=!braking&&(w||reverse)?Math.min(1,c.pedal+C.throttleRise*dt):0;
+ c.braking=braking?Math.min(1,c.braking+C.brakeRise*dt):0;
+ c.gas=c.pedal;
  const engine=power(c,dt),mu=C.mu*(c.off?C.grass:1);
  const frontShare=clamp((C.rear-c.ax*C.height/C.g)/L,.2,.8);
- const load=C.mass*C.g*mu,front=load*frontShare,rear=load*(1-frontShare)*(hand?C.handGrip:1);
+ const load=C.mass*C.g*mu,front=load*frontShare,rear=load*C.rearGrip*(1-frontShare)*(hand?C.handGrip:1);
  const den=Math.max(abs,C.lowSpeed);
  c.slipF=Math.atan2(v-C.front*r,den)+c.delta*Math.sign(u);
  c.slipR=Math.atan2(v+C.rear*r,den);
- const brake=braking?-Math.sign(u)*C.brake*C.mass:0;
- let driveForce=reverse?(u>-C.reverseLimit?-C.reverse*C.mass:0):w&&!braking?engine:0;
+ const brake=braking?-Math.sign(u)*C.brake*C.mass*c.braking:0;
+ let driveForce=reverse?(u>-C.reverseLimit?-C.reverse*C.mass:0):w&&!braking?Math.min(engine,C.driveLimit)*c.pedal:0;
  if(assisted){
   const limit=rear*C.traction*(1-C.tcCut*sat(Math.abs(c.slipR)/C.rearPeak));
   driveForce=clamp(driveForce,-limit,limit)
